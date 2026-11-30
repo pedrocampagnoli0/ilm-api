@@ -6,6 +6,7 @@ import {
 } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { accessibleBy } from '@casl/prisma';
+import { subject } from '@casl/ability';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { AbilityFactory } from '../common/casl/ability.factory.js';
 import type { AuthenticatedUser } from '../common/auth/interfaces/authenticated-user.interface.js';
@@ -342,6 +343,136 @@ export class ResultadoAvaliacaoService {
           avaliacao: r.avaliacao,
         };
       }),
+    };
+  }
+
+  /**
+   * Progressão do Radar (2º ano) pelas avaliações do ano de um município.
+   *
+   * Devolve as avaliações do ano e, para cada (avaliação, turma), quantos alunos
+   * foram avaliados e quantos estão em atenção — o front soma conforme o filtro
+   * de escola/turma. A base de cada avaliação vem de:
+   *  - `radar_snapshot`, a foto gravada pelo trigger `avaliacao_radar_snapshot`
+   *    no fechamento (avaliacao.radar_snapshot_em preenchido); ou
+   *  - `resultado_avaliacao` ao vivo, para a avaliação aberta e para as fechadas
+   *    antes de existir a foto. Mesma regra do trigger (migration
+   *    20261130120000_radar_snapshot.sql): 2º ano, presente, não transferido.
+   *
+   * Avaliado = tem leitura ou escrita lançada. Em atenção = leitura 1-2 ou
+   * escrita 1-2 (mesma regra de `radar`); `nivel_1` = os em atenção com nível 1
+   * em alguma das duas; `leitura`/`escrita` = em atenção por cada habilidade
+   * (um aluno pode contar nas duas).
+   *
+   * Escopo: professor só as próprias turmas; secretaria/diretor/coordenação as
+   * escolas a que têm acesso; administrador/ilm tudo.
+   */
+  async radarProgressao(user: AuthenticatedUser, municipioId: string, ano?: number) {
+    const ability = this.abilityFactory.createForUser(user);
+    if (!ability.can('read', subject('municipio', { id: municipioId } as never))) {
+      throw new ForbiddenException('Acesso negado');
+    }
+
+    const anoRef = ano ?? new Date().getFullYear();
+    const admin = user.perfil === 'administrador' || user.perfil === 'ilm';
+    const escopo = admin
+      ? Prisma.sql`TRUE`
+      : user.perfil === 'professor'
+        ? Prisma.sql`b.turma_id = ANY(${user.turmaIds}::uuid[])`
+        : Prisma.sql`b.escola_id = ANY(${user.escolaIds}::uuid[])`;
+
+    const av = Prisma.sql`
+      SELECT a.id, ta.nome, a.data_inicio, a.ativo, a.radar_snapshot_em,
+             COALESCE(a.radar_snapshot_em > a.closed_at, false) AS foto_posterior
+      FROM avaliacao a
+      JOIN tipo_avaliacao ta ON ta.id = a.tipo_id
+      WHERE a.municipio_id = ${municipioId}::uuid
+        AND a.data_inicio >= make_date(${anoRef}::int, 1, 1)
+        AND a.data_inicio < make_date(${anoRef}::int + 1, 1, 1)`;
+
+    const [avaliacoes, linhas] = await Promise.all([
+      this.prisma.$queryRaw<
+        Array<{
+          id: string;
+          nome: string;
+          data_inicio: string;
+          ativo: boolean | null;
+          radar_snapshot_em: Date | null;
+          foto_posterior: boolean;
+        }>
+      >`
+        SELECT av.id, av.nome, av.data_inicio::text AS data_inicio, av.ativo, av.radar_snapshot_em, av.foto_posterior
+        FROM (${av}) av
+        ORDER BY av.data_inicio, (regexp_match(av.nome, '[0-9]+'))[1]::int NULLS LAST, av.nome`,
+      this.prisma.$queryRaw<
+        Array<{
+          avaliacao_id: string;
+          turma_id: string;
+          escola_id: string;
+          avaliados: number;
+          em_atencao: number;
+          nivel_1: number;
+          leitura: number;
+          escrita: number;
+          inclusao: number;
+        }>
+      >`
+        WITH av AS (${av}),
+        base AS (
+          SELECT s.avaliacao_id, s.turma_id, s.escola_id, s.is_inclusao,
+                 s.f2_nivel_leitura AS leitura, s.f2_nivel_escrita AS escrita
+          FROM radar_snapshot s
+          JOIN av ON av.id = s.avaliacao_id AND av.radar_snapshot_em IS NOT NULL
+          UNION ALL
+          SELECT r.avaliacao_id, r.turma_id, t.escola_id, al.is_inclusao,
+                 r.f2_nivel_leitura, r.f2_nivel_escrita
+          FROM resultado_avaliacao r
+          JOIN av ON av.id = r.avaliacao_id AND av.radar_snapshot_em IS NULL
+          JOIN aluno al ON al.id = r.aluno_id AND NOT al.is_transferido
+          JOIN turma t ON t.id = r.turma_id
+          WHERE r.ciclo_id = (SELECT id FROM ciclo WHERE nome = 'fundamental_2')
+            AND r.ausente = false
+        ),
+        marcado AS (
+          SELECT b.avaliacao_id, b.turma_id, b.escola_id, b.is_inclusao,
+                 COALESCE(b.leitura IN (1, 2), false) AS leitura_baixa,
+                 COALESCE(b.escrita IN (1, 2), false) AS escrita_baixa,
+                 COALESCE(b.leitura = 1, false) OR COALESCE(b.escrita = 1, false) AS nivel_1
+          FROM base b
+          WHERE (b.leitura IS NOT NULL OR b.escrita IS NOT NULL) AND ${escopo}
+        )
+        SELECT avaliacao_id, turma_id, escola_id,
+               count(*)::int AS avaliados,
+               (count(*) FILTER (WHERE leitura_baixa OR escrita_baixa))::int AS em_atencao,
+               (count(*) FILTER (WHERE nivel_1))::int AS nivel_1,
+               (count(*) FILTER (WHERE leitura_baixa))::int AS leitura,
+               (count(*) FILTER (WHERE escrita_baixa))::int AS escrita,
+               (count(*) FILTER (WHERE (leitura_baixa OR escrita_baixa) AND is_inclusao))::int AS inclusao
+        FROM marcado
+        GROUP BY avaliacao_id, turma_id, escola_id`,
+    ]);
+
+    return {
+      data: {
+        ano: anoRef,
+        avaliacoes: avaliacoes.map((a) => ({
+          id: a.id,
+          nome: a.nome,
+          data_inicio: a.data_inicio,
+          ativo: a.ativo === true,
+          // aberta = ao vivo; foto = gravada no fechamento; foto_posterior = backfill
+          // (gravada depois do fechamento); recalculado = fechada sem foto
+          fonte:
+            a.ativo === true
+              ? 'aberta'
+              : !a.radar_snapshot_em
+                ? 'recalculado'
+                : a.foto_posterior
+                  ? 'foto_posterior'
+                  : 'foto',
+          foto_em: a.radar_snapshot_em,
+        })),
+        linhas,
+      },
     };
   }
 

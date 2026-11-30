@@ -198,6 +198,49 @@ describe('ResultadoAvaliacaoService', () => {
     });
   });
 
+  describe('radarProgressao', () => {
+    it('nega município que o usuário não pode ler, sem consultar o banco', async () => {
+      await expect(service.radarProgressao(makeProfessor(), 'outro-muni', 2026)).rejects.toThrow(
+        ForbiddenException,
+      );
+      expect(prisma.$queryRaw).not.toHaveBeenCalled();
+    });
+
+    it('classifica a fonte de cada avaliação e repassa as linhas por turma', async () => {
+      const fotoEm = new Date('2026-08-31T12:00:00Z');
+      prisma.$queryRaw
+        .mockResolvedValueOnce([
+          { id: 'a0', nome: 'Avaliação 0', data_inicio: '2026-02-01', ativo: false, radar_snapshot_em: fotoEm, foto_posterior: true },
+          { id: 'a1', nome: 'Avaliação 1', data_inicio: '2026-03-01', ativo: false, radar_snapshot_em: null },
+          { id: 'a2', nome: 'Avaliação 2', data_inicio: '2026-08-01', ativo: false, radar_snapshot_em: fotoEm },
+          { id: 'a3', nome: 'Avaliação 3', data_inicio: '2026-11-01', ativo: true, radar_snapshot_em: null },
+        ])
+        .mockResolvedValueOnce([
+          { avaliacao_id: 'a2', turma_id: 't1', escola_id: 'e1', avaliados: 20, em_atencao: 6, nivel_1: 2, leitura: 5, escrita: 4, inclusao: 1 },
+        ]);
+
+      const r = await service.radarProgressao(makeAdmin(), 'muni', 2026);
+
+      expect(r.data.ano).toBe(2026);
+      expect(r.data.avaliacoes.map((a) => [a.nome, a.fonte, a.foto_em])).toEqual([
+        ['Avaliação 0', 'foto_posterior', fotoEm],
+        ['Avaliação 1', 'recalculado', null],
+        ['Avaliação 2', 'foto', fotoEm],
+        ['Avaliação 3', 'aberta', null],
+      ]);
+      expect(r.data.linhas).toEqual([
+        { avaliacao_id: 'a2', turma_id: 't1', escola_id: 'e1', avaliados: 20, em_atencao: 6, nivel_1: 2, leitura: 5, escrita: 4, inclusao: 1 },
+      ]);
+    });
+
+    it('professor consulta o próprio município', async () => {
+      prisma.$queryRaw.mockResolvedValue([]);
+      const r = await service.radarProgressao(makeProfessor(), 'muni');
+      expect(r.data.avaliacoes).toEqual([]);
+      expect(r.data.ano).toBe(new Date().getFullYear());
+    });
+  });
+
   describe('radarAssessora', () => {
     it('nega para professor', async () => {
       await expect(service.radarAssessora(makeProfessor(), ['m1'])).rejects.toThrow(ForbiddenException);

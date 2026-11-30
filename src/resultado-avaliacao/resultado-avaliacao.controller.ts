@@ -16,6 +16,7 @@ import type { AuthenticatedUser } from '../common/auth/interfaces/authenticated-
 import { ResultadoAvaliacaoService } from './resultado-avaliacao.service.js';
 import { ListResultadosQueryDto } from './dto/list-resultados-query.dto.js';
 import { RadarAssessoraDto } from './dto/radar-assessora.dto.js';
+import { RadarProgressaoQueryDto } from './dto/radar-progressao.dto.js';
 import { UpsertBatchDto } from './dto/upsert-batch.dto.js';
 
 @ApiTags('Resultados Avaliação')
@@ -59,6 +60,22 @@ export class ResultadoAvaliacaoController {
     @Body() dto: RadarAssessoraDto,
   ) {
     return this.resultadoService.radarAssessora(user, dto.municipio_ids);
+  }
+
+  @Get('radar-progressao')
+  @ApiOperation({
+    summary:
+      'Radar 2º ano por avaliação do ano (foto do fechamento ou ao vivo)',
+  })
+  radarProgressao(
+    @CurrentUser() user: AuthenticatedUser,
+    @Query() query: RadarProgressaoQueryDto,
+  ) {
+    return this.resultadoService.radarProgressao(
+      user,
+      query.municipio_id,
+      query.ano,
+    );
   }
 
   @Get('history/:turmaId/:avaliacaoId')

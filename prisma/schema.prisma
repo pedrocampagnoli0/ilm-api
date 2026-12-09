@@ -67,6 +67,8 @@ model municipio {
   historico           String?
   timezone            String    @default("America/Araguaina")
   avaliacao_online_ativa Boolean @default(false)
+  faz_avaliacao       Boolean   @default(true)
+  fluencia_1ano_ativa Boolean   @default(false)
   created_at          DateTime  @default(now()) @db.Timestamptz(6)
   updated_at          DateTime  @default(now()) @updatedAt @db.Timestamptz(6)
 
@@ -98,6 +100,8 @@ model usuario {
   ativo             Boolean            @default(true)
   tamanho_camiseta  tamanho_camiseta?
   telefone          String?
+  valido_ate        DateTime?          @db.Date
+  flipbooks         String[]
   created_at        DateTime           @default(now()) @db.Timestamptz(6)
   updated_at        DateTime           @default(now()) @updatedAt @db.Timestamptz(6)
 
@@ -126,6 +130,7 @@ model usuario {
   impersonate_perms_granted usuario_impersonate_perm[] @relation("impersonate_grantor")
   nutror_conclusoes         nutror_modulo_conclusao[]
   nutror_enrollments        nutror_enrollment[]
+  assessora_meta_reunioes_atualizadas assessora_meta_reunioes[]
   sessoes_online_iniciadas  avaliacao_online_sessao[] @relation("avaliacao_online_sessao_iniciada_por")
 }
 
@@ -295,6 +300,7 @@ model aluno {
   resultados resultado_avaliacao[]
   import_batch_items import_aluno_batch_item[]
   sessoes_online avaliacao_online_sessao[]
+  fluencia_aplicacoes fluencia_aplicacao[]
 
   @@index([turma_id])
   @@index([is_transferido], map: "idx_aluno_is_transferido")
@@ -411,6 +417,36 @@ model avaliacao_online_sessao {
   @@index([aluno_id], map: "idx_avaliacao_online_sessao_aluno")
 }
 
+// Aplicação da avaliação de fluência de leitura (2º ano). FKs escalares sem
+// @relation só com aluno (escopo CASL da listagem); turma/usuario/avaliacao
+// ficam sem back-relation. A tabela é criada por migration no repo lermais-auth.
+model fluencia_aplicacao {
+  id              String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  aluno_id        String   @db.Uuid
+  turma_id        String   @db.Uuid
+  aplicado_por    String   @db.Uuid
+  forma_numero    Int      @db.SmallInt
+  pseudo_total    Int      @db.SmallInt
+  pseudo_ultima   Int      @db.SmallInt
+  pseudo_erros    Int[]    @db.SmallInt
+  palavras_total  Int      @db.SmallInt
+  palavras_ultima Int      @db.SmallInt
+  palavras_erros  Int[]    @db.SmallInt
+  texto_total     Int      @db.SmallInt
+  texto_ultima    Int      @db.SmallInt
+  texto_erros     Int[]    @db.SmallInt
+  texto_segundos  Int      @db.SmallInt
+  prosodia        Int      @db.SmallInt
+  observacao      String?
+  avaliacao_id    String?  @db.Uuid
+  ppm_gravado     Int?     @db.SmallInt
+  iniciada_em     DateTime @db.Timestamptz(6)
+  concluida_em    DateTime @db.Timestamptz(6)
+  created_at      DateTime @default(now()) @db.Timestamptz(6)
+
+  aluno aluno @relation(fields: [aluno_id], references: [id])
+}
+
 model avaliacao_online_resposta {
   id            String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   sessao_id     String   @db.Uuid
@@ -475,6 +511,17 @@ model log_tentativa_login {
   ip            String?
   user_agent    String?
   criado_em     DateTime         @default(now()) @db.Timestamptz(6)
+}
+
+model usuario_acesso_pagina {
+  usuario_id      String   @db.Uuid
+  data            DateTime @db.Date
+  pagina          String
+  primeiro_acesso DateTime @db.Timestamptz(6)
+  ultimo_acesso   DateTime @db.Timestamptz(6)
+  hits            Int      @default(1)
+
+  @@id([usuario_id, data, pagina])
 }
 
 model ranking_professor_diario {
@@ -720,6 +767,14 @@ model feriado {
   @@index([uf_sigla], map: "idx_feriado_uf")
 }
 
+model flipbook {
+  id         String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  titulo     String
+  url        String
+  ativo      Boolean  @default(true)
+  created_at DateTime @default(now()) @db.Timestamptz(6)
+}
+
 model assessora_municipio {
   usuario_id   String   @db.Uuid
   municipio_id String   @db.Uuid
@@ -927,4 +982,14 @@ model formacao_webhook_evento {
 
   @@index([recebido_em], map: "idx_formacao_webhook_evento_recebido")
   @@map("formacao_webhook_evento")
+}
+model assessora_meta_reunioes {
+  id             Boolean  @id @default(true)
+  meta_semanal   Int      @default(25)
+  limite_verde   Int      @default(18)
+  limite_amarelo Int      @default(12)
+  updated_at     DateTime @default(now()) @db.Timestamptz(6)
+  updated_by     String?  @db.Uuid
+
+  atualizado_por usuario? @relation(fields: [updated_by], references: [id], onDelete: SetNull)
 }

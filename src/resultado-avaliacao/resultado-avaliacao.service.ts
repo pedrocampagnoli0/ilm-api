@@ -6,6 +6,7 @@ import {
 } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { accessibleBy } from '@casl/prisma';
+import { subject } from '@casl/ability';
 import { PrismaService } from '../prisma/prisma.service.js';
 import { AbilityFactory } from '../common/casl/ability.factory.js';
 import type { AuthenticatedUser } from '../common/auth/interfaces/authenticated-user.interface.js';
@@ -238,12 +239,241 @@ export class ResultadoAvaliacaoService {
         turma_id: true,
         f2_nivel_leitura: true,
         f2_nivel_escrita: true,
-        aluno: { select: { id: true, nome: true, is_transferido: true } },
+        ppm: true,
+        aluno: { select: { id: true, nome: true, is_transferido: true, is_inclusao: true } },
         turma: { select: { id: true, nome: true, escola_id: true, professora_id: true, ciclo_id: true } },
       },
     });
 
     return { data };
+  }
+
+  /**
+   * Radar (2º ano) de vários municípios para o Painel da Assessora.
+   * Autorização: só administrador/ilm (únicos perfis com acesso ao painel); os
+   * municípios vêm do corpo porque "visualizar como" outra assessora é decidido
+   * no front. Demais perfis: 403. Uma única query (CTEs), sem RLS.
+   */
+  async radarAssessora(user: AuthenticatedUser, municipioIds: string[]) {
+    if (user.perfil !== 'administrador' && user.perfil !== 'ilm') {
+      throw new ForbiddenException('Acesso negado');
+    }
+    if (municipioIds.length === 0) return { data: [] };
+
+    const ids = [...new Set(municipioIds)];
+    const ano = new Date().getFullYear();
+    const rows = await this.prisma.$queryRaw<
+      Array<{
+        municipio_id: string;
+        nome: string;
+        alunos: bigint | number;
+        inclusao: bigint | number;
+        total: bigint | number;
+        avaliacao: string | null;
+      }>
+    >`
+      WITH ciclo2 AS (SELECT id FROM ciclo WHERE nome = 'fundamental_2'),
+      munis AS (
+        SELECT id, nome FROM municipio WHERE id = ANY(${ids}::uuid[]) AND faz_avaliacao
+      ),
+      tot AS (
+        SELECT e.municipio_id, count(*) AS n
+        FROM aluno a
+        JOIN turma t ON t.id = a.turma_id
+        JOIN escola e ON e.id = t.escola_id
+        WHERE t.ativo AND NOT a.is_transferido
+          AND t.ciclo_id = (SELECT id FROM ciclo2)
+          AND e.municipio_id = ANY(${ids}::uuid[])
+        GROUP BY e.municipio_id
+      ),
+      -- tipos do ano com ao menos um resultado do 2º ano; o de nome "maior" (natural) vence
+      tipo_escolhido AS (
+        SELECT DISTINCT ON (av.municipio_id) av.municipio_id, ta.id AS tipo_id, ta.nome
+        FROM avaliacao av
+        JOIN tipo_avaliacao ta ON ta.id = av.tipo_id
+        WHERE av.municipio_id = ANY(${ids}::uuid[])
+          AND av.data_inicio >= make_date(${ano}::int, 1, 1)
+          AND av.data_inicio < make_date(${ano}::int + 1, 1, 1)
+          AND EXISTS (
+            SELECT 1 FROM resultado_avaliacao r
+            WHERE r.avaliacao_id = av.id AND r.ciclo_id = (SELECT id FROM ciclo2)
+          )
+        ORDER BY av.municipio_id,
+          (regexp_match(ta.nome, '[0-9]+'))[1]::int DESC NULLS LAST, ta.nome DESC
+      ),
+      radar AS (
+        SELECT DISTINCT te.municipio_id, r.aluno_id, a.is_inclusao
+        FROM tipo_escolhido te
+        JOIN avaliacao av ON av.municipio_id = te.municipio_id AND av.tipo_id = te.tipo_id
+          AND av.data_inicio >= make_date(${ano}::int, 1, 1)
+          AND av.data_inicio < make_date(${ano}::int + 1, 1, 1)
+        JOIN resultado_avaliacao r ON r.avaliacao_id = av.id
+          AND r.ciclo_id = (SELECT id FROM ciclo2)
+          AND r.ausente = false
+          AND (r.f2_nivel_leitura IN (1, 2) OR r.f2_nivel_escrita IN (1, 2))
+        JOIN aluno a ON a.id = r.aluno_id AND NOT a.is_transferido
+      ),
+      agg AS (
+        SELECT municipio_id, count(*) AS alunos, count(*) FILTER (WHERE is_inclusao) AS inclusao
+        FROM radar GROUP BY municipio_id
+      )
+      SELECT m.id AS municipio_id, m.nome,
+        COALESCE(agg.alunos, 0) AS alunos,
+        COALESCE(agg.inclusao, 0) AS inclusao,
+        COALESCE(tot.n, 0) AS total,
+        te.nome AS avaliacao
+      FROM munis m
+      LEFT JOIN agg ON agg.municipio_id = m.id
+      LEFT JOIN tot ON tot.municipio_id = m.id
+      LEFT JOIN tipo_escolhido te ON te.municipio_id = m.id
+      ORDER BY m.nome
+    `;
+
+    return {
+      data: rows.map((r) => {
+        const alunos = Number(r.alunos);
+        const total = Number(r.total);
+        return {
+          municipio_id: r.municipio_id,
+          nome: r.nome,
+          alunos,
+          inclusao: Number(r.inclusao),
+          total,
+          pct: total > 0 ? (alunos / total) * 100 : 0,
+          avaliacao: r.avaliacao,
+        };
+      }),
+    };
+  }
+
+  /**
+   * Progressão do Radar (2º ano) pelas avaliações do ano de um município.
+   *
+   * Devolve as avaliações do ano e, para cada (avaliação, turma), quantos alunos
+   * foram avaliados e quantos estão em atenção — o front soma conforme o filtro
+   * de escola/turma. A base de cada avaliação vem de:
+   *  - `radar_snapshot`, a foto gravada pelo trigger `avaliacao_radar_snapshot`
+   *    no fechamento (avaliacao.radar_snapshot_em preenchido); ou
+   *  - `resultado_avaliacao` ao vivo, para a avaliação aberta e para as fechadas
+   *    antes de existir a foto. Mesma regra do trigger (migration
+   *    20261130120000_radar_snapshot.sql): 2º ano, presente, não transferido.
+   *
+   * Avaliado = tem leitura ou escrita lançada. Em atenção = leitura 1-2 ou
+   * escrita 1-2 (mesma regra de `radar`); `nivel_1` = os em atenção com nível 1
+   * em alguma das duas; `leitura`/`escrita` = em atenção por cada habilidade
+   * (um aluno pode contar nas duas).
+   *
+   * Escopo: professor só as próprias turmas; secretaria/diretor/coordenação as
+   * escolas a que têm acesso; administrador/ilm tudo.
+   */
+  async radarProgressao(user: AuthenticatedUser, municipioId: string, ano?: number) {
+    const ability = this.abilityFactory.createForUser(user);
+    if (!ability.can('read', subject('municipio', { id: municipioId } as never))) {
+      throw new ForbiddenException('Acesso negado');
+    }
+
+    const anoRef = ano ?? new Date().getFullYear();
+    const admin = user.perfil === 'administrador' || user.perfil === 'ilm';
+    const escopo = admin
+      ? Prisma.sql`TRUE`
+      : user.perfil === 'professor'
+        ? Prisma.sql`b.turma_id = ANY(${user.turmaIds}::uuid[])`
+        : Prisma.sql`b.escola_id = ANY(${user.escolaIds}::uuid[])`;
+
+    const av = Prisma.sql`
+      SELECT a.id, ta.nome, a.data_inicio, a.ativo, a.radar_snapshot_em,
+             COALESCE(a.radar_snapshot_em > a.closed_at, false) AS foto_posterior
+      FROM avaliacao a
+      JOIN tipo_avaliacao ta ON ta.id = a.tipo_id
+      WHERE a.municipio_id = ${municipioId}::uuid
+        AND a.data_inicio >= make_date(${anoRef}::int, 1, 1)
+        AND a.data_inicio < make_date(${anoRef}::int + 1, 1, 1)`;
+
+    const [avaliacoes, linhas] = await Promise.all([
+      this.prisma.$queryRaw<
+        Array<{
+          id: string;
+          nome: string;
+          data_inicio: string;
+          ativo: boolean | null;
+          radar_snapshot_em: Date | null;
+          foto_posterior: boolean;
+        }>
+      >`
+        SELECT av.id, av.nome, av.data_inicio::text AS data_inicio, av.ativo, av.radar_snapshot_em, av.foto_posterior
+        FROM (${av}) av
+        ORDER BY av.data_inicio, (regexp_match(av.nome, '[0-9]+'))[1]::int NULLS LAST, av.nome`,
+      this.prisma.$queryRaw<
+        Array<{
+          avaliacao_id: string;
+          turma_id: string;
+          escola_id: string;
+          avaliados: number;
+          em_atencao: number;
+          nivel_1: number;
+          leitura: number;
+          escrita: number;
+          inclusao: number;
+        }>
+      >`
+        WITH av AS (${av}),
+        base AS (
+          SELECT s.avaliacao_id, s.turma_id, s.escola_id, s.is_inclusao,
+                 s.f2_nivel_leitura AS leitura, s.f2_nivel_escrita AS escrita
+          FROM radar_snapshot s
+          JOIN av ON av.id = s.avaliacao_id AND av.radar_snapshot_em IS NOT NULL
+          UNION ALL
+          SELECT r.avaliacao_id, r.turma_id, t.escola_id, al.is_inclusao,
+                 r.f2_nivel_leitura, r.f2_nivel_escrita
+          FROM resultado_avaliacao r
+          JOIN av ON av.id = r.avaliacao_id AND av.radar_snapshot_em IS NULL
+          JOIN aluno al ON al.id = r.aluno_id AND NOT al.is_transferido
+          JOIN turma t ON t.id = r.turma_id
+          WHERE r.ciclo_id = (SELECT id FROM ciclo WHERE nome = 'fundamental_2')
+            AND r.ausente = false
+        ),
+        marcado AS (
+          SELECT b.avaliacao_id, b.turma_id, b.escola_id, b.is_inclusao,
+                 COALESCE(b.leitura IN (1, 2), false) AS leitura_baixa,
+                 COALESCE(b.escrita IN (1, 2), false) AS escrita_baixa,
+                 COALESCE(b.leitura = 1, false) OR COALESCE(b.escrita = 1, false) AS nivel_1
+          FROM base b
+          WHERE (b.leitura IS NOT NULL OR b.escrita IS NOT NULL) AND ${escopo}
+        )
+        SELECT avaliacao_id, turma_id, escola_id,
+               count(*)::int AS avaliados,
+               (count(*) FILTER (WHERE leitura_baixa OR escrita_baixa))::int AS em_atencao,
+               (count(*) FILTER (WHERE nivel_1))::int AS nivel_1,
+               (count(*) FILTER (WHERE leitura_baixa))::int AS leitura,
+               (count(*) FILTER (WHERE escrita_baixa))::int AS escrita,
+               (count(*) FILTER (WHERE (leitura_baixa OR escrita_baixa) AND is_inclusao))::int AS inclusao
+        FROM marcado
+        GROUP BY avaliacao_id, turma_id, escola_id`,
+    ]);
+
+    return {
+      data: {
+        ano: anoRef,
+        avaliacoes: avaliacoes.map((a) => ({
+          id: a.id,
+          nome: a.nome,
+          data_inicio: a.data_inicio,
+          ativo: a.ativo === true,
+          // aberta = ao vivo; foto = gravada no fechamento; foto_posterior = backfill
+          // (gravada depois do fechamento); recalculado = fechada sem foto
+          fonte:
+            a.ativo === true
+              ? 'aberta'
+              : !a.radar_snapshot_em
+                ? 'recalculado'
+                : a.foto_posterior
+                  ? 'foto_posterior'
+                  : 'foto',
+          foto_em: a.radar_snapshot_em,
+        })),
+        linhas,
+      },
+    };
   }
 
   /**

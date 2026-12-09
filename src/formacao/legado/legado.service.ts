@@ -5,6 +5,7 @@ import { ConfigService } from '@nestjs/config';
 import { AbilityFactory } from '../../common/casl/ability.factory.js';
 import type { AuthenticatedUser } from '../../common/auth/interfaces/authenticated-user.interface.js';
 import { PagbankLegadoClient } from './legado.client.js';
+import { hojeBrasil } from '../status.js';
 import {
   classificarStatus,
   codigoPagAe,
@@ -150,8 +151,18 @@ export class PagbankLegadoService {
       return { executado: false, motivo: impedimento, links: 0, novas: 0, atualizadas: 0, detalhes: [] };
     }
 
+    // Só turma que ainda não aconteceu (a de hoje conta): depois do evento não há vaga
+    // para contar, e reler o extrato de cada link antigo a cada meia hora era custo sem
+    // retorno. A venda já importada de evento passado fica como está — inclusive um
+    // estorno posterior, que passa a ser lançado à mão. `data` é DATE: o Prisma compara
+    // pela meia-noite UTC do dia, por isso "hoje" é montado no fuso do Brasil.
+    const hoje = new Date(`${hojeBrasil()}T00:00:00.000Z`);
+
     const lotes = await this.prisma.formacao_lote.findMany({
-      where: { checkout_url: { contains: 'pag.ae' } },
+      where: {
+        checkout_url: { contains: 'pag.ae' },
+        evento: { data: { gte: hoje } },
+      },
       select: {
         id: true,
         nome: true,

@@ -241,6 +241,26 @@ describe('ResultadoAvaliacaoService', () => {
     });
   });
 
+  describe('radarNiveis', () => {
+    it('nega município que o usuário não pode ler, sem consultar o banco', async () => {
+      await expect(service.radarNiveis(makeProfessor(), 'outro-muni', 2026)).rejects.toThrow(ForbiddenException);
+      expect(prisma.$queryRaw).not.toHaveBeenCalled();
+    });
+
+    it('repassa os níveis por aluno e avaliação', async () => {
+      const linhas = [
+        { avaliacao_id: 'a1', aluno_id: 'x', leitura: 2, escrita: 3 },
+        { avaliacao_id: 'a2', aluno_id: 'x', leitura: 3, escrita: null },
+      ];
+      prisma.$queryRaw.mockResolvedValueOnce(linhas);
+
+      const r = await service.radarNiveis(makeAdmin(), 'muni', 2026);
+
+      expect(r.data).toEqual({ ano: 2026, linhas });
+      expect(prisma.$queryRaw).toHaveBeenCalledTimes(1);
+    });
+  });
+
   describe('radarAssessora', () => {
     it('nega para professor', async () => {
       await expect(service.radarAssessora(makeProfessor(), ['m1'])).rejects.toThrow(ForbiddenException);

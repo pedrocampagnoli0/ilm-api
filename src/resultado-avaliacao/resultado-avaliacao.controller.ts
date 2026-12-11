@@ -62,6 +62,22 @@ export class ResultadoAvaliacaoController {
     return this.resultadoService.radarAssessora(user, dto.municipio_ids);
   }
 
+  @Get('radar-niveis')
+  @ApiOperation({
+    summary:
+      'Radar 2º ano: níveis de leitura e escrita por aluno em cada avaliação do ano',
+  })
+  radarNiveis(
+    @CurrentUser() user: AuthenticatedUser,
+    @Query() query: RadarProgressaoQueryDto,
+  ) {
+    return this.resultadoService.radarNiveis(
+      user,
+      query.municipio_id,
+      query.ano,
+    );
+  }
+
   @Get('radar-progressao')
   @ApiOperation({
     summary:

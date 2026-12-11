@@ -347,6 +347,74 @@ export class ResultadoAvaliacaoService {
   }
 
   /**
+   * Base do Radar (2º ano) nas avaliações do ano: um aluno avaliado por linha, da
+   * foto do fechamento quando existe, senão ao vivo. Compartilhada por
+   * `radarProgressao` (contagens por turma) e `radarNiveis` (níveis por aluno),
+   * para as duas saírem sempre da mesma base.
+   */
+  private radarBase(user: AuthenticatedUser, municipioId: string, anoRef: number) {
+    const admin = user.perfil === 'administrador' || user.perfil === 'ilm';
+    const escopo = admin
+      ? Prisma.sql`TRUE`
+      : user.perfil === 'professor'
+        ? Prisma.sql`b.turma_id = ANY(${user.turmaIds}::uuid[])`
+        : Prisma.sql`b.escola_id = ANY(${user.escolaIds}::uuid[])`;
+
+    const av = Prisma.sql`
+      SELECT a.id, ta.nome, a.data_inicio, a.ativo, a.radar_snapshot_em,
+             COALESCE(a.radar_snapshot_em > a.closed_at, false) AS foto_posterior
+      FROM avaliacao a
+      JOIN tipo_avaliacao ta ON ta.id = a.tipo_id
+      WHERE a.municipio_id = ${municipioId}::uuid
+        AND a.data_inicio >= make_date(${anoRef}::int, 1, 1)
+        AND a.data_inicio < make_date(${anoRef}::int + 1, 1, 1)`;
+
+    const base = Prisma.sql`
+          SELECT s.avaliacao_id, s.aluno_id, s.turma_id, s.escola_id, s.is_inclusao,
+                 s.f2_nivel_leitura AS leitura, s.f2_nivel_escrita AS escrita
+          FROM radar_snapshot s
+          JOIN av ON av.id = s.avaliacao_id AND av.radar_snapshot_em IS NOT NULL
+          UNION ALL
+          SELECT r.avaliacao_id, r.aluno_id, r.turma_id, t.escola_id, al.is_inclusao,
+                 r.f2_nivel_leitura, r.f2_nivel_escrita
+          FROM resultado_avaliacao r
+          JOIN av ON av.id = r.avaliacao_id AND av.radar_snapshot_em IS NULL
+          JOIN aluno al ON al.id = r.aluno_id AND NOT al.is_transferido
+          JOIN turma t ON t.id = r.turma_id
+          WHERE r.ciclo_id = (SELECT id FROM ciclo WHERE nome = 'fundamental_2')
+            AND r.ausente = false`;
+
+    return { av, base, escopo };
+  }
+
+  /**
+   * Níveis de leitura e escrita de cada aluno avaliado do 2º ano, em cada avaliação
+   * do ano — a mesma base de `radarProgressao`, sem agregar. Serve para acompanhar
+   * os mesmos alunos de uma avaliação para a outra (quem saiu do Radar, quem avançou,
+   * quem ficou). Só ids e níveis; a conta é feita por quem consome.
+   */
+  async radarNiveis(user: AuthenticatedUser, municipioId: string, ano?: number) {
+    const ability = this.abilityFactory.createForUser(user);
+    if (!ability.can('read', subject('municipio', { id: municipioId } as never))) {
+      throw new ForbiddenException('Acesso negado');
+    }
+
+    const anoRef = ano ?? new Date().getFullYear();
+    const { av, base, escopo } = this.radarBase(user, municipioId, anoRef);
+
+    const linhas = await this.prisma.$queryRaw<
+      Array<{ avaliacao_id: string; aluno_id: string; leitura: number | null; escrita: number | null }>
+    >`
+      WITH av AS (${av}),
+      base AS (${base})
+      SELECT b.avaliacao_id, b.aluno_id, b.leitura::int AS leitura, b.escrita::int AS escrita
+      FROM base b
+      WHERE (b.leitura IS NOT NULL OR b.escrita IS NOT NULL) AND ${escopo}`;
+
+    return { data: { ano: anoRef, linhas } };
+  }
+
+  /**
    * Progressão do Radar (2º ano) pelas avaliações do ano de um município.
    *
    * Devolve as avaliações do ano e, para cada (avaliação, turma), quantos alunos
@@ -373,21 +441,7 @@ export class ResultadoAvaliacaoService {
     }
 
     const anoRef = ano ?? new Date().getFullYear();
-    const admin = user.perfil === 'administrador' || user.perfil === 'ilm';
-    const escopo = admin
-      ? Prisma.sql`TRUE`
-      : user.perfil === 'professor'
-        ? Prisma.sql`b.turma_id = ANY(${user.turmaIds}::uuid[])`
-        : Prisma.sql`b.escola_id = ANY(${user.escolaIds}::uuid[])`;
-
-    const av = Prisma.sql`
-      SELECT a.id, ta.nome, a.data_inicio, a.ativo, a.radar_snapshot_em,
-             COALESCE(a.radar_snapshot_em > a.closed_at, false) AS foto_posterior
-      FROM avaliacao a
-      JOIN tipo_avaliacao ta ON ta.id = a.tipo_id
-      WHERE a.municipio_id = ${municipioId}::uuid
-        AND a.data_inicio >= make_date(${anoRef}::int, 1, 1)
-        AND a.data_inicio < make_date(${anoRef}::int + 1, 1, 1)`;
+    const { av, base, escopo } = this.radarBase(user, municipioId, anoRef);
 
     const [avaliacoes, linhas] = await Promise.all([
       this.prisma.$queryRaw<
@@ -417,21 +471,7 @@ export class ResultadoAvaliacaoService {
         }>
       >`
         WITH av AS (${av}),
-        base AS (
-          SELECT s.avaliacao_id, s.turma_id, s.escola_id, s.is_inclusao,
-                 s.f2_nivel_leitura AS leitura, s.f2_nivel_escrita AS escrita
-          FROM radar_snapshot s
-          JOIN av ON av.id = s.avaliacao_id AND av.radar_snapshot_em IS NOT NULL
-          UNION ALL
-          SELECT r.avaliacao_id, r.turma_id, t.escola_id, al.is_inclusao,
-                 r.f2_nivel_leitura, r.f2_nivel_escrita
-          FROM resultado_avaliacao r
-          JOIN av ON av.id = r.avaliacao_id AND av.radar_snapshot_em IS NULL
-          JOIN aluno al ON al.id = r.aluno_id AND NOT al.is_transferido
-          JOIN turma t ON t.id = r.turma_id
-          WHERE r.ciclo_id = (SELECT id FROM ciclo WHERE nome = 'fundamental_2')
-            AND r.ausente = false
-        ),
+        base AS (${base}),
         marcado AS (
           SELECT b.avaliacao_id, b.turma_id, b.escola_id, b.is_inclusao,
                  COALESCE(b.leitura IN (1, 2), false) AS leitura_baixa,

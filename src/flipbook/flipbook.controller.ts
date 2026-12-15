@@ -3,6 +3,7 @@ import {
   Controller,
   Delete,
   Get,
+  HttpCode,
   Param,
   ParseUUIDPipe,
   Patch,
@@ -16,6 +17,7 @@ import type { AuthenticatedUser } from '../common/auth/interfaces/authenticated-
 import { FlipbookService } from './flipbook.service.js';
 import { CreateFlipbookDto } from './dto/create-flipbook.dto.js';
 import { UpdateFlipbookDto } from './dto/update-flipbook.dto.js';
+import { ConverterHeyzineDto } from './dto/converter-heyzine.dto.js';
 
 @ApiTags('Flipbooks')
 @ApiBearerAuth()
@@ -25,7 +27,10 @@ export class FlipbookController {
   constructor(private readonly flipbookService: FlipbookService) {}
 
   @Get()
-  @ApiOperation({ summary: 'Listar flipbooks (ilm/admin: todos; demais: só os liberados no próprio usuário)' })
+  @ApiOperation({
+    summary:
+      'Listar flipbooks (ilm/admin: todos; demais: só os liberados no próprio usuário)',
+  })
   findAll(@CurrentUser() user: AuthenticatedUser) {
     return this.flipbookService.findAll(user);
   }
@@ -46,6 +51,19 @@ export class FlipbookController {
     @Body() dto: CreateFlipbookDto,
   ) {
     return this.flipbookService.create(user, dto);
+  }
+
+  @Post('heyzine')
+  @HttpCode(200)
+  @ApiOperation({
+    summary:
+      'Converter PDF em flipbook no Heyzine e cadastrar (ilm/admin). Repita com o mesmo corpo até state != started.',
+  })
+  converterHeyzine(
+    @CurrentUser() user: AuthenticatedUser,
+    @Body() dto: ConverterHeyzineDto,
+  ) {
+    return this.flipbookService.converterHeyzine(user, dto);
   }
 
   @Patch(':id')

@@ -27,7 +27,7 @@ const mockAvaliacao = {
 };
 
 function createMockPrisma() {
-  return {
+  const prisma = {
     avaliacao: {
       findMany: jest.fn().mockResolvedValue([mockAvaliacao]),
       findUnique: jest.fn().mockResolvedValue(mockAvaliacao),
@@ -41,13 +41,21 @@ function createMockPrisma() {
       count: jest.fn().mockResolvedValue(1),
     },
     resultado_avaliacao: {
-      deleteMany: jest.fn().mockResolvedValue({ count: 5 }),
+      // Nenhuma avaliação com resultados — o caminho feliz de `assertSemResultados`.
+      groupBy: jest.fn().mockResolvedValue([]),
+      deleteMany: jest.fn(),
     },
     tipo_avaliacao: {
       findMany: jest.fn().mockResolvedValue([{ id: 'tipo', nome: 'Avaliação 1' }]),
     },
-    $transaction: jest.fn().mockImplementation((args: unknown[]) => Promise.all(args)),
+    $queryRaw: jest.fn().mockResolvedValue([]),
+    // Aceita as duas formas: lista de promises (findAll) e callback interativo
+    // (delete/bulkDelete), que recebe o próprio mock como cliente da transação.
+    $transaction: jest.fn().mockImplementation((arg: unknown) =>
+      typeof arg === 'function' ? arg(prisma) : Promise.all(arg as unknown[]),
+    ),
   };
+  return prisma;
 }
 
 describe('AvaliacaoService', () => {
@@ -160,14 +168,70 @@ describe('AvaliacaoService', () => {
     expect(result.data).toBeDefined();
   });
 
-  it('should delete avaliacao with cascade', async () => {
+  it('should delete an avaliação that has no resultados', async () => {
     const result = await service.delete(makeAdmin(), 'av-uuid');
     expect(result.data.id).toBe('av-uuid');
+    expect(prisma.$queryRaw).toHaveBeenCalled(); // FOR UPDATE antes de contar
+    expect(prisma.avaliacao.delete).toHaveBeenCalledWith({ where: { id: 'av-uuid' } });
+    expect(prisma.resultado_avaliacao.deleteMany).not.toHaveBeenCalled();
   });
 
-  it('should bulk delete', async () => {
-    const result = await service.bulkDelete(makeAdmin(), ['av-uuid']);
-    expect(result.data.count).toBe(1);
+  it('should refuse to delete an avaliação that has resultados (409, nothing deleted)', async () => {
+    prisma.resultado_avaliacao.groupBy.mockResolvedValue([
+      { avaliacao_id: 'av-uuid', _count: { _all: 1234 } },
+    ]);
+    prisma.avaliacao.findMany.mockResolvedValue([
+      { id: 'av-uuid', tipo_avaliacao: { nome: 'Avaliação 3' }, municipio: { nome: 'Test' } },
+    ]);
+
+    const tentativa = service.delete(makeAdmin(), 'av-uuid');
+    await expect(tentativa).rejects.toThrow(ConflictException);
+    await expect(tentativa).rejects.toThrow(
+      'Avaliação 3 (Test) tem 1.234 resultados lançados e não pode ser excluída. Feche a avaliação em vez de excluir.',
+    );
+    expect(prisma.avaliacao.delete).not.toHaveBeenCalled();
+    expect(prisma.resultado_avaliacao.deleteMany).not.toHaveBeenCalled();
+  });
+
+  it('should use the singular when the avaliação has a single resultado', async () => {
+    prisma.resultado_avaliacao.groupBy.mockResolvedValue([
+      { avaliacao_id: 'av-uuid', _count: { _all: 1 } },
+    ]);
+    prisma.avaliacao.findMany.mockResolvedValue([
+      { id: 'av-uuid', tipo_avaliacao: { nome: 'Avaliação 3' }, municipio: { nome: 'Test' } },
+    ]);
+    await expect(service.delete(makeAdmin(), 'av-uuid')).rejects.toThrow('tem 1 resultado lançado e');
+    expect(prisma.avaliacao.delete).not.toHaveBeenCalled();
+  });
+
+  it('should deny delete for professor without touching the database', async () => {
+    await expect(service.delete(makeProfessor(), 'av-uuid')).rejects.toThrow(ForbiddenException);
+    expect(prisma.$transaction).not.toHaveBeenCalled();
+  });
+
+  it('should bulk delete avaliações that have no resultados', async () => {
+    const result = await service.bulkDelete(makeAdmin(), ['av-1', 'av-2']);
+    expect(result.data.count).toBe(2);
+    expect(prisma.avaliacao.deleteMany).toHaveBeenCalledWith({ where: { id: { in: ['av-1', 'av-2'] } } });
+    expect(prisma.resultado_avaliacao.deleteMany).not.toHaveBeenCalled();
+  });
+
+  it('should refuse the whole bulk delete when any avaliação has resultados, naming the blockers', async () => {
+    prisma.resultado_avaliacao.groupBy.mockResolvedValue([
+      { avaliacao_id: 'av-2', _count: { _all: 50 } },
+    ]);
+    prisma.avaliacao.findMany.mockResolvedValue([
+      { id: 'av-2', tipo_avaliacao: { nome: 'Avaliação 3' }, municipio: { nome: 'Cidade B' } },
+    ]);
+
+    const tentativa = service.bulkDelete(makeAdmin(), ['av-1', 'av-2', 'av-3']);
+    await expect(tentativa).rejects.toThrow(ConflictException);
+    await expect(tentativa).rejects.toThrow(
+      'Nenhuma avaliação foi excluída: 1 das 3 selecionadas têm resultados lançados — ' +
+        'Avaliação 3 (Cidade B): 50 resultados lançados. Feche essas avaliações em vez de excluir.',
+    );
+    expect(prisma.avaliacao.deleteMany).not.toHaveBeenCalled();
+    expect(prisma.resultado_avaliacao.deleteMany).not.toHaveBeenCalled();
   });
 
   it('should list tipos', async () => {

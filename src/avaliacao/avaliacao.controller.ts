@@ -70,7 +70,7 @@ export class AvaliacaoController {
   }
 
   @Delete(':id')
-  @ApiOperation({ summary: 'Excluir avaliação (e seus resultados)' })
+  @ApiOperation({ summary: 'Excluir avaliação (409 se tiver resultados lançados)' })
   remove(
     @CurrentUser() user: AuthenticatedUser,
     @Param('id', ParseUUIDPipe) id: string,
@@ -79,7 +79,7 @@ export class AvaliacaoController {
   }
 
   @Post('bulk-delete')
-  @ApiOperation({ summary: 'Excluir múltiplas avaliações' })
+  @ApiOperation({ summary: 'Excluir múltiplas avaliações (409, sem excluir nenhuma, se alguma tiver resultados lançados)' })
   bulkDelete(
     @CurrentUser() user: AuthenticatedUser,
     @Body() body: { ids: string[] },

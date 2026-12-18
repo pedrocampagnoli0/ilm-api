@@ -31,6 +31,12 @@ function normalizeAvaliacaoDates<T extends Record<string, unknown>>(row: T): T {
   return row;
 }
 
+function formatarResultados(total: number): string {
+  return total === 1
+    ? '1 resultado lançado'
+    : `${total.toLocaleString('pt-BR')} resultados lançados`;
+}
+
 @Injectable()
 export class AvaliacaoService {
   constructor(
@@ -197,6 +203,54 @@ export class AvaliacaoService {
     return { data: normalizeAvaliacaoDates(updated as Record<string, unknown>) };
   }
 
+  /** Avaliação com resultado lançado não pode ser excluída: as FKs de
+   *  `resultado_avaliacao`, `pontuacao_avaliacao_aluno`, `avaliacao_log` e
+   *  `radar_snapshot` são ON DELETE CASCADE, então o DELETE levaria tudo junto.
+   *
+   *  Precisa rodar dentro da transação que vai excluir. O `FOR UPDATE` segura as
+   *  linhas de `avaliacao` contra quem está lançando resultado agora (o INSERT em
+   *  `resultado_avaliacao` pega `FOR KEY SHARE` na avaliação por causa da FK):
+   *  o que já estava em andamento termina antes da contagem, e o que chegar
+   *  depois espera o DELETE e falha na FK em vez de ser apagado em cascata. */
+  private async assertSemResultados(tx: Prisma.TransactionClient, ids: string[]) {
+    await tx.$queryRaw`SELECT id FROM avaliacao WHERE id = ANY(${ids}::uuid[]) FOR UPDATE`;
+
+    const contagens = await tx.resultado_avaliacao.groupBy({
+      by: ['avaliacao_id'],
+      where: { avaliacao_id: { in: ids } },
+      _count: { _all: true },
+    });
+    if (contagens.length === 0) return;
+
+    const bloqueadas = await tx.avaliacao.findMany({
+      where: { id: { in: contagens.map((c) => c.avaliacao_id) } },
+      select: {
+        id: true,
+        tipo_avaliacao: { select: { nome: true } },
+        municipio: { select: { nome: true } },
+      },
+    });
+    const descricoes = contagens.map((c) => {
+      const av = bloqueadas.find((b) => b.id === c.avaliacao_id);
+      return {
+        nome: `${av?.tipo_avaliacao?.nome ?? 'Avaliação'} (${av?.municipio?.nome ?? 'município não identificado'})`,
+        resultados: formatarResultados(c._count._all),
+      };
+    });
+
+    if (ids.length === 1) {
+      const [unica] = descricoes;
+      throw new ConflictException(
+        `${unica.nome} tem ${unica.resultados} e não pode ser excluída. Feche a avaliação em vez de excluir.`,
+      );
+    }
+    throw new ConflictException(
+      `Nenhuma avaliação foi excluída: ${descricoes.length} das ${ids.length} selecionadas têm resultados lançados — ` +
+        `${descricoes.map((d) => `${d.nome}: ${d.resultados}`).join('; ')}. ` +
+        'Feche essas avaliações em vez de excluir.',
+    );
+  }
+
   async delete(user: AuthenticatedUser, id: string) {
     if (!['administrador', 'ilm'].includes(user.perfil)) {
       throw new ForbiddenException('Acesso negado');
@@ -207,11 +261,10 @@ export class AvaliacaoService {
       throw new NotFoundException('Avaliação não encontrada');
     }
 
-    // Delete resultados first (cascade)
-    await this.prisma.$transaction([
-      this.prisma.resultado_avaliacao.deleteMany({ where: { avaliacao_id: id } }),
-      this.prisma.avaliacao.delete({ where: { id } }),
-    ]);
+    await this.prisma.$transaction(async (tx) => {
+      await this.assertSemResultados(tx, [id]);
+      await tx.avaliacao.delete({ where: { id } });
+    });
 
     return { data: { id } };
   }
@@ -221,10 +274,11 @@ export class AvaliacaoService {
       throw new ForbiddenException('Acesso negado');
     }
 
-    await this.prisma.$transaction([
-      this.prisma.resultado_avaliacao.deleteMany({ where: { avaliacao_id: { in: ids } } }),
-      this.prisma.avaliacao.deleteMany({ where: { id: { in: ids } } }),
-    ]);
+    // Tudo ou nada: se uma das selecionadas tiver resultados, nenhuma é excluída.
+    await this.prisma.$transaction(async (tx) => {
+      await this.assertSemResultados(tx, ids);
+      await tx.avaliacao.deleteMany({ where: { id: { in: ids } } });
+    });
 
     return { data: { count: ids.length } };
   }
